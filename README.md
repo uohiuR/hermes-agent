@@ -28,7 +28,189 @@ Use any model you want — [Nous Portal](https://portal.nousresearch.com), OpenR
 <tr><td><b>Delegates and parallelizes</b></td><td>Spawn isolated subagents for parallel workstreams. In Desktop, choose their provider, model, and limits under Settings → Model → Subagents, then Apply the complete route. Write Python scripts that call tools via RPC, collapsing multi-step pipelines into zero-context-cost turns.</td></tr>
 <tr><td><b>Runs anywhere, not just your laptop</b></td><td>Six built-in terminal backends — local, Docker, SSH, Modal, Daytona, and Vercel Sandbox — plus plugin backends such as Singularity/Apptainer. Daytona and Modal offer serverless persistence — your agent's environment hibernates when idle and wakes on demand, costing nearly nothing between sessions. Run it on a $5 VPS or a GPU cluster.</td></tr>
 <tr><td><b>Research-ready</b></td><td>Batch trajectory generation, trajectory compression for training the next generation of tool-calling models.</td></tr>
+<tr><td><b>Embeddable in Python</b></td><td>The whole agent core is one class — <code>run_agent.AIAgent</code>. Import it, call <code>agent.chat("...")</code>, and get the same tool-calling loop the CLI, TUI and gateway use. See <a href="#using-hermes-from-python-run_agentpy">Using Hermes from Python</a>.</td></tr>
 </table>
+
+---
+
+## Using Hermes from Python (`run_agent.py`)
+
+This repository can be used directly as a Python library. Every front end (CLI, TUI, desktop, gateway) is a thin shell around one class, **`AIAgent`** in [`run_agent.py`](run_agent.py); the turn loop itself lives in `agent/` (`agent/turn_facade.py`, `agent/conversation_loop.py`, `agent/agent_init.py`). Your own scripts can drive exactly the same agent — tools, skills, memory, file editing, terminal access — without going through `hermes`.
+
+### 1. Install from source
+
+Requires **Python 3.11 – 3.14**.
+
+```bash
+git clone <this-repo-url> hermes-agent
+cd hermes-agent
+
+# Recommended: the project's managed environment (provisions Python deps, Node, ripgrep, ...)
+source ./activate            # activate.fish / activate.ps1 on other shells
+
+# Alternative: your own virtualenv
+python -m venv .venv && source .venv/bin/activate
+pip install -e .
+```
+
+Run your scripts from the repository root (or with the repo on `PYTHONPATH`) so `from run_agent import AIAgent` resolves.
+
+### 2. Configure a model and credentials
+
+`AIAgent` needs a model and an API key. Importing `run_agent` **automatically loads `.env`** from both your Hermes home (`~/.hermes/.env`, profile-aware) and the repository root, so a `load_dotenv()` call in your script is optional.
+
+```bash
+# .env in the repository root (secrets only)
+OPENROUTER_API_KEY=sk-or-...
+# or OPENAI_API_KEY / ANTHROPIC_API_KEY / NOUS_API_KEY / ... depending on your provider
+```
+
+Anything you don't pass explicitly (provider, model, toolsets, memory, compression, …) falls back to `~/.hermes/config.yaml`, so `hermes model` / `hermes setup` also configure the Python API.
+
+### 3. Minimal example
+
+This is what [`test_agent.py`](test_agent.py) does:
+
+```python
+from run_agent import AIAgent
+
+agent = AIAgent(
+    model="deepseek/deepseek-v4.1-flash-1017",   # provider/model id (OpenRouter-style)
+    quiet_mode=True,                             # no spinners / progress output
+)
+response = agent.chat("Summarise the README of this repository in 5 bullet points.")
+print(response)
+agent.close()
+```
+
+```bash
+python test_agent.py
+```
+
+### 4. `chat()` vs `run_conversation()`
+
+| Method | Returns | Use it when |
+| --- | --- | --- |
+| `agent.chat(message, stream_callback=None)` | `str` — the final answer | You only need the final text |
+| `agent.run_conversation(user_message, system_message=None, conversation_history=None, task_id=None, stream_callback=None)` | `dict` | You need the message history, status, or multi-turn control |
+
+`run_conversation()` returns a dict containing:
+
+| Key | Meaning |
+| --- | --- |
+| `final_response` | The assistant's final text |
+| `messages` | Full OpenAI-format message list for this conversation (including tool calls and tool results) |
+| `api_calls` | Number of model API calls made during the turn |
+| `completed` | `True` when the turn finished normally |
+| `failed` / `error` / `partial` | Present when the turn failed or ended early (e.g. interrupted, context overflow, content-policy block) |
+
+```python
+result = agent.run_conversation("What Python version does this project require?")
+if result.get("failed"):
+    print("Error:", result.get("error"))
+else:
+    print(result["final_response"])
+    print("API calls:", result["api_calls"], "messages:", len(result["messages"]))
+```
+
+### 5. Multi-turn conversations
+
+Pass the previous `messages` back as `conversation_history`:
+
+```python
+history = None
+for question in ["Create a file notes.md with a TODO list.", "Now add a third item to it."]:
+    result = agent.run_conversation(question, conversation_history=history)
+    history = result["messages"]
+    print(result["final_response"])
+```
+
+### 6. Streaming output
+
+```python
+agent.chat(
+    "Explain what run_agent.py does.",
+    stream_callback=lambda delta: print(delta, end="", flush=True),
+)
+```
+
+### 7. Letting the agent edit files and run commands
+
+Tools are grouped into **toolsets**. Restrict or extend what the agent may do with `enabled_toolsets` / `disabled_toolsets`, and set the working directory with `cwd`:
+
+```python
+agent = AIAgent(
+    model="anthropic/claude-sonnet-4.6",
+    enabled_toolsets=["file", "terminal"],       # read/write/patch files + shell commands
+    cwd="/path/to/your/project",                 # where file and terminal tools operate
+    max_iterations=30,                           # cap tool-calling iterations (default: unlimited)
+    quiet_mode=True,
+)
+print(agent.chat("Rename the function `foo` to `bar` in src/utils.py and update its callers."))
+agent.close()
+```
+
+Common toolsets: `file`, `terminal`, `web`, `search`, `browser`, `vision`, `image_gen`, `code_execution`, `delegation`, `memory`, `skills`, `todo`, `safe`, `coding`, `debugging`. List every toolset and tool with:
+
+```bash
+python run_agent.py --list_tools
+```
+
+Use `disabled_toolsets=["terminal"]` for a no-shell agent, or `enabled_toolsets=["safe"]` for a conservative preset.
+
+### 8. Custom / self-hosted endpoints
+
+Any OpenAI-compatible endpoint (vLLM, SGLang, Ollama, LM Studio, Azure, …) works:
+
+```python
+agent = AIAgent(
+    base_url="http://localhost:30000/v1",
+    api_key="not-needed-for-local",
+    model="my-local-model",
+)
+```
+
+Or pick a configured provider by name with `provider="openrouter"` / `"anthropic"` / `"nous"` / ….
+
+### 9. Frequently used `AIAgent` parameters
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `model` | from `config.yaml` | Model id, e.g. `"anthropic/claude-sonnet-4.6"` |
+| `provider` | from `config.yaml` | Provider name (`openrouter`, `anthropic`, `openai`, `nous`, …) |
+| `base_url`, `api_key` | from config / `.env` | Override the endpoint and key |
+| `enabled_toolsets`, `disabled_toolsets` | config | Lists of toolset names |
+| `max_iterations` | unlimited | Max tool-calling iterations per turn |
+| `cwd` | current dir | Working directory for file/terminal tools |
+| `quiet_mode` | `False` | Suppress CLI-style progress output |
+| `verbose_logging` | `False` | Debug logging |
+| `ephemeral_system_prompt` | `None` | Extra system instructions for this agent (not persisted to trajectories) |
+| `session_id` | auto | Reuse a session id to continue a stored session |
+| `skip_memory` | `False` | Disable persistent memory for this agent |
+| `skip_context_files` | `False` | Don't load `AGENTS.md` / context files from `cwd` |
+| `save_trajectories` | `False` | Append conversations to trajectory JSONL files |
+| `max_tokens`, `reasoning_config` | provider default | Generation limits / reasoning effort |
+| `fallback_model` | `None` | `{"provider": ..., "model": ...}` used when the primary fails |
+| `stream_delta_callback`, `tool_start_callback`, `tool_complete_callback`, `step_callback`, `status_callback` | `None` | Hooks for streaming text, tool activity and progress in your own UI |
+
+The full list of keyword arguments is the `AIAgent.__init__` signature in [`run_agent.py`](run_agent.py) (implementation in `agent/agent_init.py`).
+
+Call `agent.close()` when you're done to release HTTP clients, terminal sandboxes and browser sessions.
+
+### 10. Running `run_agent.py` from the command line
+
+`run_agent.py` is also a single-query runner (installed as the `hermes-agent` command):
+
+```bash
+python run_agent.py --query "What's new in Python 3.13?" --model anthropic/claude-sonnet-4.6
+python run_agent.py --enabled_toolsets=web,vision --query "analyze https://example.com"
+python run_agent.py --disabled_toolsets=terminal --query "no command execution"
+python run_agent.py --base_url http://localhost:30000/v1 --api_key x --model my-model -q "hello"
+python run_agent.py --save_trajectories --query "your question"
+python run_agent.py --help
+```
+
+Flags: `--query/-q` (or a positional prompt), `--model`, `--api-key`, `--base-url`, `--max-turns` (default 10), `--enabled-toolsets`, `--disabled-toolsets`, `--list-tools`, `--save-trajectories`, `--save-sample`, `--verbose`, `--log-prefix-chars`. For the full interactive experience use `hermes`.
 
 ---
 
